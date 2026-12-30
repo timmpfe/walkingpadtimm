@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Walking pad live</title>
+<style>
+:root{color-scheme:light;--bg:#e9eef0;--fg:#14262e;--dim:#526871;--belt:#14262e;--on:#f2f7f8;--go:#ffcb2f}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0e1a20;--fg:#e6eff2;--dim:#93aab3;--belt:#1d323c}}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.45 "Avenir Next",system-ui,sans-serif}
+main{max-width:30rem;margin:auto;padding:calc(16px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom))}
+.belt{background:var(--belt);color:var(--on);border-radius:28px;padding:28px 20px;text-align:center;border-bottom:8px solid var(--go)}
+.big{font:700 6rem/1 "Avenir Next Condensed",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+dl{margin:20px 0}
+dl div{display:flex;justify-content:space-between;align-items:baseline;padding:10px 4px;border-bottom:1px solid var(--dim)}
+dt{color:var(--dim)} dd{margin:0;font-size:1.8rem;font-weight:700;font-variant-numeric:tabular-nums}
+#km{font-size:3rem}
+button{width:100%;padding:16px;border:0;border-radius:14px;background:var(--go);color:#14262e;font:700 1.1rem inherit;font-family:inherit}
+#status{min-height:3em;color:var(--dim)}
+pre{white-space:pre-wrap;word-break:break-all;font-size:12px}
+</style>
+</head>
+<body>
+<main>
+  <div class="belt"><div class="big" id="kph">0.0</div>km/h</div>
+  <dl>
+    <div><dt>Distance (km)</dt><dd id="km">0.00</dd></div>
+    <div><dt>Time</dt><dd id="time">0:00</dd></div>
+    <div><dt>Steps</dt><dd id="steps">–</dd></div>
+    <div><dt>Energy (kcal)</dt><dd id="kcal">–</dd></div>
+  </dl>
+  <button id="btn">Connect walking pad</button>
+  <p id="status">Switch on the pad and close the PitPat app.</p>
+  <details><summary>Raw data for troubleshooting</summary><pre id="raw">Nothing received yet.</pre></details>
+</main>
+<script>
+// PitPat decoding follows github.com/simon44556/beltline (public domain)
+const uuid = n => `0000${n}-0000-1000-8000-00805f9b34fb`;
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+const HEARTBEAT = Uint8Array.of(0x6a, 0x05, 0xfd, 0xf8, 0x43); // PitPat expects a reply to each packet
+let device, last = {};
+
+function pitpat(b) {
+  if (b.length < 31) return null;
+  const u16 = o => b[o] << 8 | b[o+1];
+  const u32 = o => ((b[o] << 24) | (b[o+1] << 16) | (b[o+2] << 8) | b[o+3]) >>> 0;
+  const unit = b[26] & 0x80 ? 1.609344 : 1;
+  return {
+    kph: u16(3) / 1000 * unit,
+    km: u32(7) / 1000 * unit,
+    steps: u32(14) || (b.length >= 46 && b[0] === 0x67 ? u16(43) : 0),
+    kcal: u16(18),
+    sec: Math.round(u32(20) / 1000)
+  };
+}
+
+// Standard fitness machine "Treadmill Data" (0x2ACD)
+function ftms(b) {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const f = v.getUint16(0, true), r = {};
+  let o = 2;
+  const take = (bit, size, read) => {
+    if (f & (1 << bit) && o + size <= b.length) { if (read) read(); o += size; }
+  };
+  if (!(f & 1)) { r.kph = v.getUint16(o, true) / 100; o += 2; }
+  take(1, 2);
+  take(2, 3, () => r.km = (v.getUint16(o, true) + (v.getUint8(o+2) << 16)) / 1000);
+  take(3, 4); take(4, 4); take(5, 1); take(6, 1);
+  take(7, 5, () => r.kcal = v.getUint16(o, true));
+  take(8, 1); take(9, 1);
+  take(10, 2, () => r.sec = v.getUint16(o, true));
+  return r;
+}
+
+function show(r) {
+  Object.assign(last, r);
+  if (last.kph != null) $('kph').textContent = last.kph.toFixed(1);
+  if (last.km != null) $('km').textContent = last.km.toFixed(2);
+  if (last.sec != null) $('time').textContent = Math.floor(last.sec / 60) + ':' + String(last.sec % 60).padStart(2, '0');
+  if (last.steps) $('steps').textContent = last.steps;
+  if (last.kcal != null) $('kcal').textContent = last.kcal;
+}
+
+async function connect() {
+  if (!navigator.bluetooth) return say('This browser has no Bluetooth access. Open this page in Bluefy.');
+  try {
+    say('Choose your pad. It may be called PitPat-… or Mindtree-HID.');
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true, optionalServices: [uuid('fba0'), uuid('1826')]
+    });
+    say('Connecting…');
+    device.addEventListener('gattserverdisconnected', () => {
+      say('Connection lost. Tap the button to reconnect.');
+      $('kph').textContent = '0.0';
+    });
+    const server = await device.gatt.connect();
+    let service, isPitpat = true;
+    try { service = await server.getPrimaryService(uuid('fba0')); }
+    catch { service = await server.getPrimaryService(uuid('1826')); isPitpat = false; }
+    const notify = await service.getCharacteristic(uuid(isPitpat ? 'fba2' : '2acd'));
+    const write = isPitpat ? await service.getCharacteristic(uuid('fba1')) : null;
+    last = {};
+    notify.addEventListener('characteristicvaluechanged', e => {
+      const d = e.target.value;
+      const b = new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+      $('raw').textContent = `${b.length} bytes: ` + Array.from(b, x => x.toString(16).padStart(2, '0')).join(' ');
+      const r = isPitpat ? pitpat(b) : ftms(b);
+      if (r) show(r);
+      if (write) write.writeValue(HEARTBEAT).catch(() => {});
+    });
+    await notify.startNotifications();
+    say(`Connected to ${device.name || 'your pad'} (${isPitpat ? 'PitPat' : 'FTMS'}). Start walking.`);
+    navigator.wakeLock?.request('screen').catch(() => {});
+  } catch (err) {
+    device?.gatt.disconnect();
+    say(`Could not connect: ${err.message}. Check that the pad is on and no other app is using it.`);
+  }
+}
+$('btn').onclick = () => { device?.gatt.disconnect(); connect(); };
+</script>
+</body>
+</html>
