@@ -15,6 +15,10 @@ dl{margin:20px 0}
 dl div{display:flex;justify-content:space-between;align-items:baseline;padding:10px 4px;border-bottom:1px solid var(--dim)}
 dt{color:var(--dim)} dd{margin:0;font-size:1.8rem;font-weight:700;font-variant-numeric:tabular-nums}
 #km{font-size:3rem}
+.ctl{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+.ctl button{font-size:1.3rem;padding:20px;touch-action:manipulation}
+#stop{grid-column:1/-1;background:#c62f2f;color:#fff}
+button:disabled{opacity:.4}
 button{width:100%;padding:16px;border:0;border-radius:14px;background:var(--go);color:#14262e;font:700 1.1rem inherit;font-family:inherit}
 #status{min-height:3em;color:var(--dim)}
 pre{white-space:pre-wrap;word-break:break-all;font-size:12px}
@@ -23,12 +27,18 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px}
 <body>
 <main>
   <div class="belt"><div class="big" id="kph">0.0</div>km/h</div>
+  <div class="ctl">
+    <button id="slower" disabled>− Slower</button>
+    <button id="faster" disabled>+ Faster</button>
+    <button id="stop" disabled>Stop</button>
+  </div>
   <dl>
     <div><dt>Distance (km)</dt><dd id="km">0.00</dd></div>
     <div><dt>Time</dt><dd id="time">0:00</dd></div>
-    <div><dt>Steps</dt><dd id="steps">–</dd></div>
+    <div><dt>Steps (estimated)</dt><dd id="steps">–</dd></div>
     <div><dt>Energy (kcal)</dt><dd id="kcal">–</dd></div>
   </dl>
+  <p><label>Your step length at 5 km/h <input id="len" type="number" inputmode="numeric" min="40" max="120" value="90" style="width:4em;font-size:16px"> cm</label></p>
   <button id="btn">Connect walking pad</button>
   <p id="status">Switch on the pad and close the PitPat app.</p>
   <details><summary>Raw data for troubleshooting</summary><pre id="raw">Nothing received yet.</pre></details>
@@ -39,7 +49,47 @@ const uuid = n => `0000${n}-0000-1000-8000-00805f9b34fb`;
 const $ = id => document.getElementById(id);
 const say = t => $('status').textContent = t;
 const HEARTBEAT = Uint8Array.of(0x6a, 0x05, 0xfd, 0xf8, 0x43); // PitPat expects a reply to each packet
-let device, last = {};
+let device, last = {}, send = null, pending = null, want = null, wantAt = 0;
+let estimate = 0, prevKm = null;
+try { $('len').value = localStorage.getItem('stepCm') || 90; } catch {}
+$('len').onchange = () => { try { localStorage.setItem('stepCm', $('len').value); } catch {} };
+
+// Step length grows roughly with the square root of walking speed
+function countSteps(r) {
+  if (r.km == null) return;
+  if (prevKm == null || r.km < prevKm) { estimate = 0; prevKm = 0; } // new walk
+  const kph = r.kph || last.kph;
+  if (!(kph > 0)) return; // keep the distance until a speed is known
+  const cm = Number($('len').value) || 90;
+  estimate += (r.km - prevKm) * 1000 / (cm / 100 * Math.sqrt(kph / 5));
+  prevKm = r.km;
+}
+
+const MIN = 1, MAX = 6, STEP = 0.5;
+
+// 23-byte PitPat command. cmd: 4 = run/set speed, 0 = stop. Weight only affects the pad's kcal.
+function command(kph, mode, cmd) {
+  const a = new Uint8Array(23), speed = Math.round(kph * 1000);
+  a.set([0x6a, 0x17]);
+  a[6] = speed >> 8; a[7] = speed & 255; a[8] = mode; a[10] = 80; a[12] = cmd;
+  const id = 58965456623n;
+  for (let i = 0; i < 8; i++) a[13+i] = Number((id >> BigInt(56 - i*8)) & 255n);
+  for (let i = 1; i <= 20; i++) a[21] ^= a[i];
+  a[22] = 0x43;
+  return a;
+}
+
+function enable(on) { for (const id of ['slower', 'faster', 'stop']) $(id).disabled = !on; }
+
+function change(delta) {
+  if (!send || !(last.kph > 0)) return say('Start the belt with the remote first.');
+  if (pending?.stop) return;
+  const base = want != null && Date.now() - wantAt < 4000 ? want : (last.target || last.kph);
+  want = Math.round(Math.min(MAX, Math.max(MIN, base + delta)) * 10) / 10;
+  wantAt = Date.now();
+  say(`Setting ${want.toFixed(1)} km/h`);
+  send.speed(want);
+}
 
 function pitpat(b) {
   if (b.length < 31) return null;
@@ -48,6 +98,8 @@ function pitpat(b) {
   const unit = b[26] & 0x80 ? 1.609344 : 1;
   return {
     kph: u16(3) / 1000 * unit,
+    target: u16(5) / 1000 * unit,
+    imperial: unit !== 1,
     km: u32(7) / 1000 * unit,
     steps: u32(14) || (b.length >= 46 && b[0] === 0x67 ? u16(43) : 0),
     kcal: u16(18),
@@ -74,11 +126,12 @@ function ftms(b) {
 }
 
 function show(r) {
+  countSteps(r);
   Object.assign(last, r);
   if (last.kph != null) $('kph').textContent = last.kph.toFixed(1);
   if (last.km != null) $('km').textContent = last.km.toFixed(2);
   if (last.sec != null) $('time').textContent = Math.floor(last.sec / 60) + ':' + String(last.sec % 60).padStart(2, '0');
-  if (last.steps) $('steps').textContent = last.steps;
+  $('steps').textContent = Math.round(estimate);
   if (last.kcal != null) $('kcal').textContent = last.kcal;
 }
 
@@ -93,6 +146,7 @@ async function connect() {
     device.addEventListener('gattserverdisconnected', () => {
       say('Connection lost. Tap the button to reconnect.');
       $('kph').textContent = '0.0';
+      send = pending = want = null; enable(false);
     });
     const server = await device.gatt.connect();
     let service, isPitpat = true;
@@ -100,16 +154,34 @@ async function connect() {
     catch { service = await server.getPrimaryService(uuid('1826')); isPitpat = false; }
     const notify = await service.getCharacteristic(uuid(isPitpat ? 'fba2' : '2acd'));
     const write = isPitpat ? await service.getCharacteristic(uuid('fba1')) : null;
-    last = {};
+    last = {}; pending = want = null;
     notify.addEventListener('characteristicvaluechanged', e => {
       const d = e.target.value;
       const b = new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
       $('raw').textContent = `${b.length} bytes: ` + Array.from(b, x => x.toString(16).padStart(2, '0')).join(' ');
       const r = isPitpat ? pitpat(b) : ftms(b);
       if (r) show(r);
-      if (write) write.writeValue(HEARTBEAT).catch(() => {});
+      // PitPat: a queued command replaces the next heartbeat
+      if (write) { write.writeValue(pending?.bytes || HEARTBEAT).catch(() => {}); pending = null; }
     });
     await notify.startNotifications();
+    if (isPitpat) {
+      send = {
+        // Commands are sent in km/h
+        speed: v => pending = { bytes: command(v, 5, 4) },
+        stop: () => pending = { bytes: command(MIN, 1, 0), stop: true }
+      };
+    } else {
+      const cp = await service.getCharacteristic(uuid('2ad9'));
+      await cp.startNotifications();
+      await cp.writeValue(Uint8Array.of(0)); // request control
+      const put = a => cp.writeValue(Uint8Array.from(a)).catch(e => say('Command failed: ' + e.message));
+      send = {
+        speed: v => { const n = Math.round(v * 100); put([2, n & 255, n >> 8]); },
+        stop: () => put([8, 1])
+      };
+    }
+    enable(true);
     say(`Connected to ${device.name || 'your pad'} (${isPitpat ? 'PitPat' : 'FTMS'}). Start walking.`);
     navigator.wakeLock?.request('screen').catch(() => {});
   } catch (err) {
@@ -117,6 +189,9 @@ async function connect() {
     say(`Could not connect: ${err.message}. Check that the pad is on and no other app is using it.`);
   }
 }
+$('faster').onclick = () => change(STEP);
+$('slower').onclick = () => change(-STEP);
+$('stop').onclick = () => { want = null; send?.stop(); say('Stopping'); };
 $('btn').onclick = () => { device?.gatt.disconnect(); connect(); };
 </script>
 </body>
